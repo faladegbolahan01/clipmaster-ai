@@ -56,6 +56,7 @@ export async function youtube(_id, query) {
     dialog, h('h2', {}, 'Upload status'), status);
 }
 
+const secretInput = placeholder => h('input.secret', { type: 'text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder, 'aria-label': 'API key' });
 const HELP = {
   stt: ['Speech to text', 'Needed for AI clipping and subtitles. Groq and OpenAI work; “local” runs Whisper on the server with no key (install it first).'],
   llm: ['Language model', 'Chooses highlights and writes titles and descriptions.'],
@@ -63,14 +64,28 @@ const HELP = {
 };
 export async function settings() {
   const data = await api('GET', '/settings');
+  // One key sets up both AI services. Masked text field, so the browser does not offer to save it as a password.
+  const quick = secretInput('Paste your Groq key (gsk_…)');
+  const ready = data.status.stt.ready && data.status.llm.ready;
+  const quickCard = h('div.card.hero', {}, h('h3', {}, ready ? 'AI is ready ✓' : 'Quick setup'),
+    h('p.muted', {}, 'One free Groq key turns on AI clipping, subtitles and YouTube text. Get it at console.groq.com/keys.'),
+    quick, h('p', {}, btn(ready ? 'Replace key' : 'Turn on AI', async () => {
+      const apiKey = quick.value.trim();
+      if (!apiKey.startsWith('gsk_')) return toast('A Groq key starts with gsk_', true);
+      for (const kind of ['stt', 'llm']) await api('PUT', `/settings/${kind}`, { provider: 'groq', apiKey, model: '' });
+      quick.value = '';
+      toast('AI is ready');
+      dispatchEvent(new HashChangeEvent('hashchange'));
+    }, '.primary.wide')));
   return h('div', {}, h('h1', {}, 'Settings'), h('p.muted', {}, 'API keys are encrypted on the server and never sent back to the browser. Providers may charge you or limit free use.'),
+    quickCard, h('h2', {}, 'Advanced'),
     h('div.grid', {}, Object.entries(HELP).map(([kind, [label, help]]) => {
       const saved = data.saved[kind] || {}, st = data.status[kind];
       const badge = h('span.tag'), show = s => { badge.textContent = s.ready ? `Ready: ${s.provider} (${s.source})` : 'Not set up'; badge.className = 'tag ' + (s.ready ? 'good' : 'bad'); };
       show(st);
       const model = h('input', { value: saved.model || '', placeholder: data.presets[kind][saved.provider] || 'Model name' });
       const provider = select(saved.provider || '', [['', 'Use server default'], ...Object.keys(data.presets[kind]).filter(p => p !== 'custom')], v => { model.placeholder = data.presets[kind][v] || 'Model name (required)'; model.value = ''; });
-      const key = h('input', { type: 'password', autocomplete: 'off', placeholder: saved.hasKey ? 'Saved — leave empty to keep' : 'API key' });
+      const key = secretInput(saved.hasKey ? 'Saved — leave empty to keep' : 'API key');
       const account = h('input', { value: saved.accountId || '' });
       return h('div.card', {}, h('h3', {}, label), badge, h('p.muted', {}, help), field('Provider', provider), field('API key', key), field('Model (empty uses the default shown)', model),
         kind === 'image' && field('Cloudflare account ID (Cloudflare only)', account),

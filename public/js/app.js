@@ -6,7 +6,23 @@ import { youtube, settings } from './account.js';
 
 const root = document.getElementById('app');
 const routes = { '': dashboard, video: videoPage, projects, edit: editor, thumbnails, youtube, settings };
-const links = [['', 'Studio'], ['projects', 'My Projects'], ['thumbnails', 'Thumbnails'], ['youtube', 'YouTube'], ['settings', 'Settings']];
+// [route, label, title, icon path (24x24 line icon)]
+const links = [
+  ['', 'Studio', 'Studio', 'M4 11l8-7 8 7v8a1 1 0 01-1 1h-4v-6H9v6H5a1 1 0 01-1-1z'],
+  ['projects', 'Projects', 'My Projects', 'M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z'],
+  ['thumbnails', 'Thumbs', 'Thumbnails', 'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15.5 9h.01'],
+  ['youtube', 'YouTube', 'YouTube', 'M3 7a3 3 0 013-3h12a3 3 0 013 3v10a3 3 0 01-3 3H6a3 3 0 01-3-3zM10 9l5 3-5 3z'],
+  ['settings', 'Settings', 'Settings', 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4']
+];
+function icon(d) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg'), path = document.createElementNS(ns, 'path');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  path.setAttribute('d', d);
+  svg.append(path);
+  return svg;
+}
 let serial = 0;
 
 async function route(email) {
@@ -15,9 +31,22 @@ async function route(email) {
   const mine = ++serial;
   view.alive = () => mine === serial;
   const main = h('main', {}, h('p.muted', {}, 'Loading…'));
+  // Video and editor screens belong to the Studio tab.
+  const active = ['video', 'edit'].includes(page) || !routes[page] ? '' : page;
+  const title = page === 'video' ? 'Clips' : page === 'edit' ? 'Editor' : links.find(l => l[0] === active)[2];
+  const signOut = async () => { await api('POST', '/auth/logout'); location.href = '/'; };
   root.replaceChildren(h('div.shell', {},
-    h('nav', {}, h('div.brand', {}, 'CLIPMASTER AI'), links.map(([p, t]) => h('a', { href: '#/' + p, class: p === page ? 'on' : '' }, t)),
-      h('div.spacer'), h('div.muted', {}, email), btn('Sign out', async () => { await api('POST', '/auth/logout'); location.href = '/'; }, '.link')), main));
+    h('header.topbar', {},
+      ['video', 'edit'].includes(page)
+        ? h('button.back', { type: 'button', 'aria-label': 'Back', onclick: () => history.length > 1 ? history.back() : (location.hash = '#/') }, icon('M15 5l-7 7 7 7'))
+        : h('img.logo', { src: '/icons/icon-192.png', alt: '' }),
+      h('div.title', {}, title),
+      btn('Sign out', signOut, '.small')),
+    h('nav', { 'aria-label': 'Main' }, h('div.brand', {}, 'CLIPMASTER AI'),
+      links.map(([p, label, , d]) => h('a', { href: '#/' + p, class: p === active ? 'on' : '', 'aria-current': p === active ? 'page' : null }, icon(d), h('span', {}, label))),
+      h('div.spacer'), h('div.muted.who', {}, email), btn('Sign out', signOut, '.link.side-out')),
+    main));
+  scrollTo(0, 0);
   try {
     const node = await (routes[page] || dashboard)(id, new URLSearchParams(query));
     if (mine === serial) main.replaceChildren(node);
