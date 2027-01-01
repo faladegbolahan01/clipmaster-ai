@@ -1,5 +1,7 @@
 import { h, api, btn, toast, clock, parseClock, size, select, field, progress, running, metadataView, poll } from './ui.js';
 import { uploadPanel } from './upload.js';
+import { makeShort, shareButton, shortStatus } from './shorts.js';
+import { TEMPLATE_OPTIONS, LANGUAGE_OPTIONS } from './templates.js';
 
 const makeEdit = async body => { const { id } = await api('POST', '/edits', body); location.hash = '#/edit/' + id; };
 const statusTag = s => h('span.tag' + (s === 'failed' ? '.bad' : s === 'ready' ? '.good' : ''), {}, s);
@@ -45,22 +47,65 @@ export async function videoPage(id) {
   const jobBox = h('div'), clipsBox = h('div.grid'), head = h('div'), script = h('div.card', { style: 'max-height:260px;overflow:auto' });
   let v, lastClips = '';
   const settings = { length: 30, count: 5 };
+  const shortBoxes = new Map();
+  let edits = [], exports = [];
+  // Choices are remembered on this phone.
+  const options = { template: 'bold', language: '', tighten: true, zoom: true, progressBar: false, handle: '' };
+  try { Object.assign(options, JSON.parse(localStorage.getItem('shortOptions'))); } catch {}
+  const choose = (key, value) => { options[key] = value; try { localStorage.setItem('shortOptions', JSON.stringify(options)); } catch {} };
+  const brand = await api('GET', '/brand');
+  if (brand.template) options.template = brand.template;
+  if (brand.handle) options.handle = brand.handle;
+  const tick = (key, label) => h('label.check', {}, h('input', { type: 'checkbox', checked: options[key], onchange: e => choose(key, e.target.checked) }), label);
+  const shortsBusy = () => edits.some(e => shortBoxes.has(e.clipId) && e.job?.type === 'export' && running(e.job));
+  const showShorts = () => shortBoxes.forEach((box, clipId) => shortStatus(box, clipId, edits, exports));
+  async function short(ids) {
+    for (const clipId of ids) await makeShort(clipId, { ...options, highlight: brand.highlight, logoId: brand.logoId || null });
+    toast(ids.length > 1 ? `Making ${ids.length} Shorts` : 'Making your Short');
+    await refresh(); watch();
+  }
 
+  const summaryBox = h('div');
+  let lastSummary = '';
+  function showSummary() {
+    const s = v.summary, job = v.job?.type === 'summary' ? v.job : null;
+    const state = JSON.stringify([s, job]);
+    if (state === lastSummary) return;
+    lastSummary = state;
+    const text = s ? [s.summary, ...s.points.map(p => '• ' + p)].join('\n') : '';
+    summaryBox.replaceChildren(...[
+      progress(job),
+      s && h('p', {}, s.summary),
+      s && s.points.length ? h('ul', {}, s.points.map(p => h('li', {}, p))) : null,
+      s && h('div.row', {},
+        btn('Listen', () => { speechSynthesis.cancel(); speechSynthesis.speak(new SpeechSynthesisUtterance(text)); }, '.small'),
+        btn('Stop', () => speechSynthesis.cancel(), '.small'),
+        btn('Copy', async () => { await navigator.clipboard.writeText(text); toast('Copied'); }, '.small'))
+    ].filter(Boolean));
+  }
+  const summaryCard = h('div.card', {}, h('p.muted', {}, 'A short summary of what is said in this video.'),
+    h('p', {}, btn('Summarize speech', async () => { await api('POST', `/videos/${id}/summary`); await refresh(); watch(); }, '.primary')), summaryBox);
   async function refresh() {
-    v = await api('GET', `/videos/${id}`);
+    [v, edits, exports] = await Promise.all([`/videos/${id}`, '/edits', '/exports'].map(u => api('GET', u)));
     jobBox.replaceChildren(...[progress(v.job?.type === 'analyze' ? v.job : null)].filter(Boolean));
     analyseBtn.disabled = running(v.job);
     head.replaceChildren(h('h1', { style: 'overflow-wrap:anywhere' }, v.name), h('p.muted', {}, `${clock(v.duration)} · ${size(v.size)} · ${v.width}×${v.height}${v.hasAudio ? '' : ' · no audio'}`));
-    const next = JSON.stringify(v.clips);
+    const next = JSON.stringify([v.clips, Boolean(v.transcript)]);
     if (next !== lastClips) {
       lastClips = next;
-      clipsBox.replaceChildren(...(v.clips.length ? v.clips.map(clipCard) : [h('p.muted', {}, 'No clips yet.')]));
+      shortBoxes.clear();
+      allBtn.hidden = v.clips.length < 2;
+      clipsBox.replaceChildren(...(v.clips.length ? [...v.clips].sort((x, y) => (y.score ?? -1) - (x.score ?? -1)).map(clipCard) : [h('p.muted', {}, 'No clips yet.')]));
       script.replaceChildren(...(v.transcript ? v.transcript.segments.map(s => h('div', { style: 'cursor:pointer;padding:3px 0', onclick: () => { player.currentTime = s.s; player.play(); } }, h('span.muted', {}, clock(s.s) + '  '), s.text))
         : [h('span.muted', {}, 'The transcript appears after analysis.')]));
     }
+    showShorts();
+    showSummary();
   }
   function clipCard(c) {
     const meta = h('div', {}, metadataView(c.metadata));
+    const shortBox = h('div');
+    shortBoxes.set(c.id, shortBox);
     return h('div.card', {},
       h('video.media', { controls: true, preload: 'none', playsinline: true, poster: `/api/clips/${c.id}/thumb`, src: `/api/clips/${c.id}/stream` }),
       h('h3', { style: 'margin-top:10px' }, c.title),
@@ -70,9 +115,11 @@ export async function videoPage(id) {
       c.hook && h('p', {}, h('b', {}, 'Hook: '), c.hook),
       c.reason && h('p.muted', {}, c.reason),
       h('label.check', {}, h('input', { type: 'checkbox', checked: c.kept, onchange: async e => { try { await api('PATCH', `/clips/${c.id}`, { kept: e.target.checked }); } catch (err) { toast(err.message, true); } } }), 'Keep this clip'),
+      h('p', {}, btn('Make Short', () => short([c.id]), '.primary.wide')),
+      shortBox,
       h('div.row', { style: 'margin-top:8px' },
-        btn('Edit & caption', () => makeEdit({ clipId: c.id }), '.small.primary'),
-        h('a.btn.small', { href: `/api/clips/${c.id}/stream?download` }, 'Download'),
+        btn('Edit & caption', () => makeEdit({ clipId: c.id }), '.small'),
+        h('a.btn.small', { href: `/api/clips/${c.id}/stream?download` }, 'Download clip'),
         btn('YouTube text', async () => { meta.replaceChildren(h('p.muted', {}, 'Writing…')); try { meta.replaceChildren(metadataView(await api('POST', `/clips/${c.id}/metadata`))); } catch (e) { meta.replaceChildren(); throw e; } }, '.small'),
         btn('Delete', async () => { await api('DELETE', `/clips/${c.id}`); await refresh(); }, '.small.danger')),
       meta);
@@ -86,21 +133,28 @@ export async function videoPage(id) {
   const analyseBtn = btn('Find clips with AI', async () => { await api('POST', `/videos/${id}/analyze`, { ...settings, focus: focus.value }); await refresh(); watch(); }, '.primary');
   const from = h('input', { placeholder: '00:02:15', inputmode: 'numeric' }), to = h('input', { placeholder: '00:03:00', inputmode: 'numeric' });
   const now = input => btn('Use player time', () => { input.value = clock(player.currentTime); }, '.small');
+  const allBtn = btn('Make all Shorts', () => short(v.clips.map(c => c.id)), '.primary.wide');
+  const picks = [
+    h('div.cols', {}, field('Subtitle template', select(options.template, TEMPLATE_OPTIONS, v => choose('template', v))),
+      field('Subtitle language', select(options.language, LANGUAGE_OPTIONS, v => choose('language', v)))),
+    tick('tighten', 'Cut pauses and “um”s'), tick('zoom', 'Zoom cuts'), tick('progressBar', 'Progress bar'),
+    field('Your @handle on the video (optional)', h('input', { value: options.handle, maxlength: 40, placeholder: '@yourname', oninput: e => choose('handle', e.target.value) }))
+  ];
   let watching = false;
   function watch() {
     if (watching) return;
     watching = true;
-    poll(async () => { await refresh(); if (!running(v.job)) { watching = false; return false; } });
+    poll(async () => { await refresh(); if (!running(v.job) && !shortsBusy()) { watching = false; return false; } });
   }
   await refresh();
-  if (running(v.job)) watch();
+  if (running(v.job) || shortsBusy()) watch();
   return h('div', {}, head,
     h('div.editor', {}, h('div', {}, player, h('div.row', { style: 'margin-top:8px' }, btn('Edit full video', () => makeEdit({ videoId: id, aspect: '16:9' })))),
       h('div', {},
         h('div.card', {}, h('h3', {}, 'AI clipping'), h('div.cols', {}, field('Clip length', h('div', {}, lengthPick, custom)), field('How many', count)), field('Focus', focus), h('p', {}, analyseBtn), jobBox),
         h('div.card', { style: 'margin-top:14px' }, h('h3', {}, 'Cut a clip yourself'), h('div.cols', {}, h('div', {}, field('Start', from), now(from)), h('div', {}, field('End', to), now(to))),
           h('p', {}, btn('Extract clip', async () => { await api('POST', `/videos/${id}/clips`, { start: parseClock(from.value), end: parseClock(to.value) }); toast('Clip extracted'); await refresh(); }))))),
-    h('h2', {}, 'Clips'), clipsBox, h('h2', {}, 'Transcript'), script);
+    h('h2', {}, 'Clips'), h('div.card', { style: 'margin-bottom:14px' }, h('p.muted', {}, 'Make Short turns a clip into a vertical video with face tracking and subtitles.'), picks, h('p', {}, allBtn)), clipsBox, h('h2', {}, 'Voice summary'), summaryCard, h('h2', {}, 'Transcript'), script);
 }
 
 export async function projects() {
@@ -118,7 +172,7 @@ export async function projects() {
       const meta = h('div', {}, metadataView(x.metadata)), notes = h('input', { placeholder: 'Note for AI (if no transcript)' });
       return h('div.card', {}, h('video.media', { controls: true, preload: 'none', playsinline: true, poster: `/api/exports/${x.id}/thumb`, src: `/api/exports/${x.id}/stream` }),
         h('h3', {}, x.name), h('div.muted', {}, `${clock(x.duration)} · ${size(x.size)} · ${x.aspect}`),
-        h('div.row', { style: 'margin:8px 0' }, h('a.btn.small.primary', { href: `/api/exports/${x.id}/download` }, 'Download'),
+        h('div.row', { style: 'margin:8px 0' }, shareButton(x), h('a.btn.small', { href: `/api/exports/${x.id}/download` }, 'Download'),
           h('a.btn.small', { href: '#/youtube?export=' + x.id }, 'To YouTube'),
           btn('YouTube text', async () => { meta.replaceChildren(metadataView(await api('POST', `/exports/${x.id}/metadata`, { notes: notes.value }))); }, '.small'),
           btn('Delete', async () => { if (confirm('Delete this export?')) { await api('DELETE', `/exports/${x.id}`); reload(); } }, '.small.danger')),

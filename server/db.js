@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS yt_uploads(id TEXT PRIMARY KEY, user_id TEXT, export_
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, created);
 `);
 
+db.exec('CREATE TABLE IF NOT EXISTS passkeys(id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, public_key TEXT, created INTEGER)');
+if (!db.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'recovery')) db.exec('ALTER TABLE users ADD COLUMN recovery TEXT');
+
+if (!db.prepare('PRAGMA table_info(users)').all().some(c => c.name === 'google_id')) db.exec('ALTER TABLE users ADD COLUMN google_id TEXT');
+
 export const uid = () => crypto.randomBytes(12).toString('base64url');
 export const now = () => Date.now();
 export const get = (sql, ...a) => db.prepare(sql).get(...a);

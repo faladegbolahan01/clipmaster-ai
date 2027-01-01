@@ -1,4 +1,56 @@
-import { h, api, btn, toast, select, field, progress, running, poll, size } from './ui.js';
+import { h, api, btn, toast, select, field, progress, running, poll, size, copyRow } from './ui.js';
+import { setUpUnlock, unlockSupported } from './auth.js';
+import { filePicker } from './upload.js';
+import { TEMPLATE_OPTIONS } from './templates.js';
+
+async function brandCard() {
+  const brand = await api('GET', '/brand');
+  const preview = h('div');
+  const showLogo = () => preview.replaceChildren(...(brand.logoId ? [h('div.row', {}, h('img.brandlogo', { src: `/api/assets/${brand.logoId}/file`, alt: 'Your logo' }),
+    btn('Remove logo', async () => { brand.logoId = null; await save(); showLogo(); }, '.small'))] : []));
+  const handle = h('input', { value: brand.handle || '', maxlength: 40, placeholder: '@yourname' });
+  const custom = h('input', { type: 'checkbox', checked: Boolean(brand.highlight) });
+  const colour = h('input', { type: 'color', value: brand.highlight || '#a855f7', oninput: () => { custom.checked = true; } });
+  let template = brand.template || '';
+  async function save() {
+    Object.assign(brand, await api('PUT', '/brand', { template, handle: handle.value, highlight: custom.checked ? colour.value : '', logoId: brand.logoId }));
+    toast('Brand saved');
+  }
+  showLogo();
+  return h('div.card', {}, h('h3', {}, 'Brand kit'), h('p.muted', {}, 'Used automatically by Make Short.'),
+    field('Caption template', select(template, [['', 'No preference'], ...TEMPLATE_OPTIONS], v => { template = v; })),
+    h('label.check', {}, custom, 'Use my own highlight colour'), colour,
+    field('@handle', handle), h('label', {}, 'Logo (PNG with a clear background looks best)'), preview,
+    h('p', {}, filePicker('Upload logo', 'image/png,image/jpeg,image/webp', 'image', async id => { brand.logoId = id; await save(); showLogo(); })),
+    btn('Save brand', save, '.primary'));
+}
+
+async function securityCard() {
+  const info = await api('GET', '/auth/security');
+  const password = h('input', { type: 'password', autocomplete: 'current-password' });
+  const next = h('input', { type: 'password', autocomplete: 'new-password', minlength: 8 });
+  const code = h('div'), unlockState = h('p.muted');
+  const showUnlock = on => { unlockState.textContent = on ? 'Face / fingerprint unlock is on.' : 'Face / fingerprint unlock is off.'; };
+  showUnlock(info.passkeys);
+  const need = () => { if (!password.value) throw new Error('Enter your current password first'); return password.value; };
+  return h('div.card', {}, h('h3', {}, 'Sign-in and security'),
+    !info.recovery && h('p.error', {}, 'You have no recovery code yet. Create one so you can reset a forgotten password.'),
+    field('Current password', password),
+    h('div.row', { style: 'margin-top:10px' },
+      btn(info.recovery ? 'New recovery code' : 'Create recovery code', async () => {
+        const r = await api('POST', '/auth/recovery', { password: need() });
+        code.replaceChildren(copyRow('Save this now. It is shown only once.', r.recovery));
+      }, '.primary'),
+      unlockSupported() && btn('Turn on face / fingerprint unlock', async () => { await setUpUnlock(need()); showUnlock(true); toast('Unlock is on'); }),
+      btn('Turn unlock off', async () => { await api('POST', '/auth/passkey/remove'); showUnlock(false); }, '.small')),
+    code, unlockState,
+    info.google
+      ? h('p', {}, info.googleLinked ? 'Google is connected. ✓' : h('a.btn', { href: '/api/auth/google?link=1' }, 'Connect Google sign-in'))
+      : h('div.notice', {}, h('p', {}, 'Google sign-in is off. To turn it on, create a “Web application” OAuth client in Google Cloud Console, add this redirect URI, then set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET on the server:'), h('code', {}, info.redirectUri)),
+    field('New password', next),
+    h('p', {}, btn('Change password', async () => { await api('POST', '/auth/password', { current: need(), password: next.value }); next.value = password.value = ''; toast('Password changed'); })));
+}
+
 
 export async function youtube(_id, query) {
   const [info, exports, thumbs] = await Promise.all([api('GET', '/youtube'), api('GET', '/exports'), api('GET', '/thumbnails')]);
@@ -63,7 +115,7 @@ const HELP = {
   image: ['Image generation (optional)', 'Only used for AI thumbnail backgrounds.']
 };
 export async function settings() {
-  const data = await api('GET', '/settings');
+  const [data, brand, security] = await Promise.all([api('GET', '/settings'), brandCard(), securityCard()]);
   // One key sets up both AI services. Masked text field, so the browser does not offer to save it as a password.
   const quick = secretInput('Paste your Groq key (gsk_…)');
   const ready = data.status.stt.ready && data.status.llm.ready;
@@ -78,7 +130,7 @@ export async function settings() {
       dispatchEvent(new HashChangeEvent('hashchange'));
     }, '.primary.wide')));
   return h('div', {}, h('h1', {}, 'Settings'), h('p.muted', {}, 'API keys are encrypted on the server and never sent back to the browser. Providers may charge you or limit free use.'),
-    quickCard, h('h2', {}, 'Advanced'),
+    quickCard, h('h2', {}, 'Your brand'), brand, h('h2', {}, 'Account'), security, h('h2', {}, 'Advanced'),
     h('div.grid', {}, Object.entries(HELP).map(([kind, [label, help]]) => {
       const saved = data.saved[kind] || {}, st = data.status[kind];
       const badge = h('span.tag'), show = s => { badge.textContent = s.ready ? `Ready: ${s.provider} (${s.source})` : 'Not set up'; badge.className = 'tag ' + (s.ready ? 'good' : 'bad'); };

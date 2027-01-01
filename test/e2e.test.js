@@ -7,16 +7,18 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import S3rver from 's3rver';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cm-'));
 const fixtures = path.join(import.meta.dirname, 'fixtures');
 let base, server, standIn, s3, cookie = '';
+let claims = null;
 const seen = { stt: 0, llm: 0, youtube: null, thumb: false };
 
-const words = 'This is the first important lesson. Never skip your warm up before you train. That was the funniest thing I have seen all year. Here is the story of how we started.'.split(' ');
+const words = 'Um This is the first important lesson. Never skip your warm up before you train. That was the funniest thing I have seen all year. Here is the story of how we started.'.split(' ');
 function transcript() {
-  const list = words.map((w, i) => ({ word: w, start: 0.5 + i * 0.55, end: 0.95 + i * 0.55 }));
+  const list = words.map((w, i) => ({ word: w, start: 0.5 + i * 0.55 + (i > 8 ? 1.5 : 0), end: 0.95 + i * 0.55 + (i > 8 ? 1.5 : 0) }));
   return { words: list, segments: [[0, 6], [6, 15], [15, 25], [25, words.length]].map(([a, b]) => ({ text: words.slice(a, b).join(' '), start: list[a].start, end: list[b - 1].end })) };
 }
 
@@ -30,12 +32,14 @@ before(async () => {
     if (req.url.endsWith('/chat/completions')) {
       seen.llm++;
       const system = JSON.parse(body).messages[0].content;
+      if (system.startsWith('Translate each subtitle')) return json({ choices: [{ message: { content: JSON.stringify({ lines: JSON.parse(JSON.parse(body).messages[1].content).lines.map(l => 'fr ' + l) }) } }] });
+      if (system.startsWith('Summarise')) return json({ choices: [{ message: { content: JSON.stringify({ summary: 'A short talk about warming up.', points: ['Warm up first'] }) } }] });
       const content = system.includes('short-form video editor')
         ? { clips: [{ start: 0.5, end: 6, category: 'educational', title: 'Warm up first', description: 'A training tip', hook: 'Stop skipping this', score: 82, reason: 'Clear advice' }, { start: 9, end: 17, category: 'funny', title: 'Funniest moment', score: 71 }] }
         : { title: 'Warm up first', description: 'Why it matters.', hashtags: ['#fitness'], keywords: ['warm up'], thumbnailText: 'WARM UP', pinnedComments: ['Do you warm up?'] };
       return json({ choices: [{ message: { content: JSON.stringify(content) } }] });
     }
-    if (req.url === '/token') return json({ access_token: 'a', refresh_token: 'r', expires_in: 3600 });
+    if (req.url === '/token') return json({ access_token: 'a', refresh_token: 'r', expires_in: 3600, ...(claims && { id_token: `x.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.y` }) });
     if (req.url.startsWith('/youtube/v3/channels')) return json({ items: [{ snippet: { title: 'Test Channel' } }] });
     if (req.url.startsWith('/upload/youtube/v3/videos') && req.method === 'POST') { seen.youtube = JSON.parse(body); return json({}, { location: `http://127.0.0.1:${standIn.address().port}/session` }); }
     if (req.url === '/session') return json({ id: 'YT123', status: { privacyStatus: 'private' } });
@@ -128,6 +132,10 @@ test('AI pipeline cuts real clips', async () => {
   clip = v.clips[0];
   const info = probe(await save(`/clips/${clip.id}/stream`, 'clip.mp4'));
   assert.ok(Math.abs(Number(info.format.duration) - (clip.end - clip.start)) < 0.3);
+  await api('POST', `/videos/${videoId}/summary`, {});
+  await wait(async () => (await api('GET', `/videos/${videoId}`)).job);
+  assert.equal((await api('GET', `/videos/${videoId}`)).summary.points[0], 'Warm up first');
+  assert.equal(seen.stt, 1); // the transcript is reused
   const manual = await api('POST', `/videos/${videoId}/clips`, { start: 20, end: 24 });
   assert.equal(manual.source, 'manual');
   const meta = await api('POST', `/clips/${clip.id}/metadata`, {});
@@ -163,6 +171,95 @@ test('edit, track the face, caption and export', async () => {
   assert.ok(Math.abs(Number(info.format.duration) - (1.5 + 5 + 4 - 0.5 + 1.5)) < 0.3, info.format.duration);
   assert.equal((await api('GET', '/downloads')).length, 1);
   if (process.env.KEEP) fs.copyFileSync(file, path.join(process.env.KEEP, 'out.mp4'));
+});
+
+test('effects cut pauses and fillers, zoom, draw a bar and translate', async () => {
+  const id = (await api('POST', '/edits', { videoId })).id;
+  const { doc } = await api('GET', `/edits/${id}`);
+  doc.segments = [{ videoId, start: 0, end: 22 }];
+  await api('PUT', `/edits/${id}`, { doc: { ...doc, tighten: true, zoom: true, progressBar: true, handle: "@me: it's {x}" } });
+  await api('POST', `/edits/${id}/export`, {});
+  await wait(async () => (await api('GET', `/edits/${id}`)).job);
+  const out = (await api('GET', '/exports')).find(x => x.editId === id);
+  assert.ok(out.duration < 21.5 && out.duration > 10, `pauses should be cut: ${out.duration}`);
+  const info = probe(await save(`/exports/${out.id}/download`, 'tight.mp4'));
+  const [v, a] = ['video', 'audio'].map(t => Number(info.streams.find(s => s.codec_type === t).duration));
+  assert.ok(Math.abs(v - a) < 0.25, `audio and video stay in step: ${v} ${a}`);
+  await api('POST', `/edits/${id}/translate`, { language: 'Klingon' }, { expect: 400 });
+  const r = await api('POST', `/edits/${id}/translate`, { language: 'French' });
+  assert.equal(r.doc.language, 'French'); assert.ok(r.doc.words.length);
+  await api('DELETE', `/exports/${out.id}`);
+  await api('DELETE', `/edits/${id}`);
+});
+
+test('brand logo, recovery code, password reset and passkey sign-in', async () => {
+  const send = (path, body, headers = {}) => fetch(base + '/api' + path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-requested-with': 'clipmaster', ...headers }, body: JSON.stringify(body) });
+  const reg = await send('/auth/register', { email: 'reset@example.com', password: 'first-password' });
+  const { recovery } = await reg.json();
+  assert.match(recovery, /^[0-9A-F]{4}(-[0-9A-F]{4}){4}$/);
+  assert.equal((await send('/auth/reset', { email: 'reset@example.com', code: 'AAAA', password: 'second-password' })).status, 401);
+  const reset = await send('/auth/reset', { email: 'reset@example.com', code: recovery.toLowerCase(), password: 'second-password' });
+  assert.equal(reset.status, 200);
+  assert.equal((await send('/auth/login', { email: 'reset@example.com', password: 'first-password' })).status, 401);
+  assert.equal((await send('/auth/reset', { email: 'reset@example.com', code: recovery, password: 'third-password' })).status, 401, 'a code works once');
+
+  const cookie = reset.headers.get('set-cookie').split(';')[0];
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const { config } = await import('../server/config.js');
+  const site = new URL(config.baseUrl);
+  const signed = (type, challenge, flags = 5) => {
+    const clientData = Buffer.from(JSON.stringify({ type, challenge, origin: site.origin }));
+    const auth = Buffer.concat([crypto.createHash('sha256').update(site.hostname).digest(), Buffer.from([flags, 0, 0, 0, 0])]);
+    return { id: 'cred-1', clientDataJSON: clientData.toString('base64url'), authenticatorData: auth.toString('base64url'),
+      signature: crypto.sign('sha256', Buffer.concat([auth, crypto.createHash('sha256').update(clientData).digest()]), privateKey).toString('base64url') };
+  };
+  assert.equal((await send('/auth/passkey/setup', { password: 'wrong' }, { cookie })).status, 403);
+  let o = await (await send('/auth/passkey/setup', { password: 'second-password' }, { cookie })).json();
+  assert.equal((await send('/auth/passkey/register', { ...signed('webauthn.create', o.challenge), publicKey: publicKey.export({ type: 'spki', format: 'der' }).toString('base64url') }, { cookie })).status, 200);
+  o = await (await send('/auth/passkey/options', {})).json();
+  const answer = signed('webauthn.get', o.challenge);
+  assert.equal((await send('/auth/passkey/login', answer)).status, 200);
+  assert.equal((await send('/auth/passkey/login', answer)).status, 400, 'no replay');
+  o = await (await send('/auth/passkey/options', {})).json();
+  assert.equal((await send('/auth/passkey/login', signed('webauthn.get', o.challenge, 1))).status, 400, 'unlock must be verified');
+
+  // Google sign-in: a password account must be linked while signed in first.
+  const google = async (link, cookies, sub, email) => {
+    const go = await fetch(base + '/api/auth/google' + (link ? '?link=1' : ''), { redirect: 'manual', headers: { cookie: cookies } });
+    assert.equal(go.status, 302);
+    const oauth = go.headers.get('set-cookie').split(';')[0];
+    const state = new URL(go.headers.get('location')).searchParams.get('state');
+    claims = { aud: 'id', iss: 'https://accounts.google.com', sub, email, email_verified: true, exp: Math.floor(Date.now() / 1000) + 600 };
+    const back = await fetch(`${base}/api/auth/google/callback?code=c&state=${state}`, { redirect: 'manual', headers: { cookie: `${cookies}; ${oauth}` } });
+    return { to: back.headers.get('location'), session: back.headers.get('set-cookie') };
+  };
+  assert.equal((await google(false, '', 'g-1', 'reset@example.com')).to, '/?signin=link-first');
+  const signedIn = (await send('/auth/login', { email: 'reset@example.com', password: 'second-password' })).headers.get('set-cookie').split(';')[0];
+  assert.equal((await google(true, signedIn, 'g-1', 'reset@example.com')).to, '/?signin=linked#/settings');
+  const viaGoogle = await google(false, '', 'g-1', 'reset@example.com');
+  assert.equal(viaGoogle.to, '/?signin=google');
+  assert.match(viaGoogle.session, /cm_session=/);
+  const forged = await fetch(base + '/api/auth/google/callback?code=c&state=made-up', { redirect: 'manual' });
+  assert.equal(forged.headers.get('location'), '/?signin=cancelled');
+
+  // The logo is drawn onto an export.
+  const png = path.join(tmp, 'logo.png');
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=red:s=100x100', '-frames:v', '1', png]);
+  const logoId = await upload(png, 'image');
+  await api('PUT', '/brand', { template: 'yellow', handle: '@me', highlight: '#00ff00', logoId });
+  assert.equal((await api('GET', '/brand')).logoId, logoId);
+  const id = (await api('POST', '/edits', { videoId })).id;
+  const { doc } = await api('GET', `/edits/${id}`);
+  await api('PUT', `/edits/${id}`, { doc: { ...doc, segments: [{ videoId, start: 0, end: 4 }], logoId, progressBar: true } });
+  await api('POST', `/edits/${id}/export`, {});
+  await wait(async () => (await api('GET', `/edits/${id}`)).job);
+  const out = (await api('GET', '/exports')).find(x => x.editId === id);
+  const file = await save(`/exports/${out.id}/download`, 'logo.mp4');
+  const info = probe(file).streams.find(s => s.codec_type === 'video');
+  const px = execFileSync('ffmpeg', ['-v', 'error', '-ss', '1', '-i', file, '-frames:v', '1', '-vf', `crop=4:4:${Math.round(info.width * 0.88)}:${Math.round(info.height * 0.06)}`, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']);
+  assert.ok(px[0] > 180 && px[1] < 80 && px[2] < 80, `logo colour ${[...px.subarray(0, 3)]}`);
+  await api('DELETE', `/exports/${out.id}`);
+  await api('DELETE', `/edits/${id}`);
 });
 
 test('other formats and all transitions render', async () => {

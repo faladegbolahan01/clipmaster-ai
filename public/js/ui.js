@@ -40,7 +40,7 @@ export function btn(label, action, cls = '') {
       try { await action(); } catch (err) { toast(err.message, true); }
       b.disabled = false;
     }
-  }, label);
+  }, ...[label].flat());
 }
 export const clock = s => {
   s = Math.max(0, Number(s) || 0);

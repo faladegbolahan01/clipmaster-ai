@@ -7,12 +7,14 @@ import { router as videos } from './routes/videos.js';
 import { router as studio, jobs } from './routes/studio.js';
 import { ingest, ingestFailed } from './services/ingest.js';
 import { analyze } from './services/analyze.js';
+import { summarise } from './services/summary.js';
 import { importVideo } from './services/importer.js';
 import { uploadJob, uploadFailed } from './services/youtube.js';
 
 register('ingest', ingest, ingestFailed);
 register('import', importVideo, ingestFailed);
 register('analyze', analyze);
+register('summary', summarise);
 register('transcribe', jobs.transcribe);
 register('preview', jobs.preview);
 register('export', jobs.export);

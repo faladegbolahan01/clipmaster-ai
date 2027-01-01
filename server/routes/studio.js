@@ -9,6 +9,7 @@ import { render, editWords, timeline, SIZES, TRANSITIONS } from '../media/render
 import { STYLES } from '../media/captions.js';
 import { transcribeVideo } from '../services/analyze.js';
 import { generateMetadata, keywordsFrom } from '../services/metadata.js';
+import { translateWords } from '../services/translate.js';
 import { PRESETS, status, imager } from '../providers/index.js';
 import { userSettings, saveSettings } from '../settings.js';
 import * as yt from '../services/youtube.js';
@@ -17,6 +18,8 @@ export const router = express.Router();
 const num = (v, min, max, d) => { const n = Number(v ?? d); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d; };
 const hex = (v, d) => /^#[0-9a-f]{6}$/i.test(v) ? v : d;
 const str = (v, n) => String(v ?? '').slice(0, n);
+
+export const LANGUAGES = ['English', 'French', 'Spanish', 'Portuguese', 'German', 'Swahili', 'Hausa', 'Yoruba', 'Igbo', 'Nigerian Pidgin'];
 
 // Every value that reaches FFmpeg is validated or clamped here.
 export function sanitiseDoc(doc, userId) {
@@ -40,6 +43,8 @@ export function sanitiseDoc(doc, userId) {
     aspect: SIZES[doc.aspect] ? doc.aspect : '9:16',
     reframe: ['auto', 'center', 'fit', 'manual'].includes(doc.reframe) ? doc.reframe : 'auto',
     segments, words,
+    tighten: Boolean(doc.tighten), zoom: Boolean(doc.zoom), progressBar: Boolean(doc.progressBar),
+    handle: str(doc.handle, 40).trim(), logoId: str(doc.logoId, 40) || null, language: LANGUAGES.includes(doc.language) ? doc.language : '',
     captions: {
       enabled: Boolean(c.enabled), style: STYLES[c.style] ? c.style : 'bold', size: num(c.size, 24, 180, 72), position: num(c.position, 5, 95, 72),
       color: hex(c.color, '#ffffff'), highlight: hex(c.highlight, '#a855f7'), outlineColor: hex(c.outlineColor, '#000000'),
@@ -101,6 +106,19 @@ router.post('/edits/:id/transcribe', (req, res) => {
   const e = owned('edits', req.params.id, req);
   enqueue(req.user.id, 'transcribe', e.id);
   res.json({});
+});
+router.post('/edits/:id/translate', async (req, res) => {
+  const e = owned('edits', req.params.id, req);
+  const doc = JSON.parse(e.doc);
+  const language = req.body.language;
+  if (!LANGUAGES.includes(language)) throw bad('Choose a language');
+  // Translate from the original speech, never from an earlier translation.
+  const words = !doc.language && doc.words?.length ? doc.words : wordsFor(doc);
+  if (!words.length) throw bad('Generate subtitles first');
+  const translated = await translateWords(req.user.id, words, language);
+  const next = { ...doc, words: translated, language, captions: { ...doc.captions, enabled: true } };
+  update('edits', e.id, { doc: JSON.stringify(next), updated: now() });
+  res.json({ doc: next });
 });
 router.post('/edits/:id/keywords', async (req, res) => {
   const e = owned('edits', req.params.id, req);
@@ -186,6 +204,20 @@ router.post('/exports/:id/metadata', async (req, res) => {
 });
 router.get('/downloads', (req, res) => res.json(all('SELECT * FROM downloads WHERE user_id=? ORDER BY created DESC LIMIT 100', req.user.id)));
 router.get('/jobs', (req, res) => res.json(all('SELECT id,type,target,status,progress,stage,error,created,updated FROM jobs WHERE user_id=? ORDER BY created DESC LIMIT 50', req.user.id)));
+
+/* ---- brand kit ---- */
+router.get('/brand', (req, res) => res.json(userSettings(req.user.id).brand || {}));
+router.put('/brand', (req, res) => {
+  const b = req.body;
+  const logoId = b.logoId ? owned('assets', b.logoId, req).id : null;
+  const brand = {
+    template: /^[a-z]{1,20}$/.test(b.template) ? b.template : '',
+    highlight: /^#[0-9a-f]{6}$/i.test(b.highlight) ? b.highlight : '',
+    handle: String(b.handle || '').trim().slice(0, 40), logoId
+  };
+  saveSettings(req.user.id, { ...userSettings(req.user.id), brand });
+  res.json(brand);
+});
 
 /* ---- assets (music, intro/outro, images) ---- */
 router.get('/assets', (req, res) => res.json(all('SELECT id,kind,name,duration,created FROM assets WHERE user_id=? ORDER BY created DESC', req.user.id)));

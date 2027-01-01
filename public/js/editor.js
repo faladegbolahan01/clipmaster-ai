@@ -1,5 +1,6 @@
 import { h, api, btn, toast, clock, parseClock, select, field, progress, running, poll } from './ui.js';
 import { filePicker } from './upload.js';
+import { TEMPLATES, TEMPLATE_OPTIONS, LANGUAGE_OPTIONS } from './templates.js';
 
 const TRANSITIONS = [['none', 'Cut'], ['fade', 'Cross fade'], ['fadeblack', 'Fade through black'], ['dissolve', 'Dissolve'], ['wipeleft', 'Wipe'], ['slideleft', 'Slide left'], ['slideup', 'Slide up'], ['circleopen', 'Circle']];
 
@@ -8,6 +9,7 @@ export async function editor(id) {
   let doc = data.doc, autoWords = data.autoWords, name = data.name, sel = 0, tab = 'Clip', dirty = false, saving = null, version = 0;
   const videos = (await api('GET', '/videos')).filter(v => v.status === 'ready');
   let assets = await api('GET', '/assets');
+  const brand = await api('GET', '/brand');
 
   const player = h('video', { playsinline: true, controls: true, preload: 'auto' });
   const tl = h('div.tl'), panel = h('div.card'), tabs = h('div.tabs'), result = h('div'), saveState = h('span.muted', {}, 'Saved');
@@ -116,6 +118,15 @@ export async function editor(id) {
       return [
         check('Show subtitles', c.enabled, v => { c.enabled = v; }),
         !words.length && h('p', {}, btn('Transcribe speech with AI', async () => { await save(); await api('POST', `/edits/${id}/transcribe`); watch(); }, '.primary')),
+        field('Template', select('', [['', 'Choose a look…'], ...TEMPLATE_OPTIONS], v => { if (v) { Object.assign(c, TEMPLATES[v].captions); changed(true); } })),
+        words.length > 0 && field('Translate subtitles', select(doc.language || '', LANGUAGE_OPTIONS, async v => {
+          try {
+            await save();
+            if (!v) { doc.language = ''; doc.words = null; changed(true); return; }
+            toast('Translating…');
+            doc = (await api('POST', `/edits/${id}/translate`, { language: v })).doc; draw(); toast('Subtitles translated');
+          } catch (e) { toast(e.message, true); draw(); }
+        })),
         h('div.cols', {},
           field('Style', select(c.style, [['bold', 'Bold pop'], ['karaoke', 'Karaoke'], ['oneword', 'One word'], ['clean', 'Clean'], ['serif', 'Serif slide']], v => { c.style = v; changed(); })),
           field('Words per line', select(c.wordsPerLine || 0, [['0', 'Style default'], '1', '2', '3', '4', '6', '8'], v => { c.wordsPerLine = Number(v); changed(); })),
@@ -131,6 +142,16 @@ export async function editor(id) {
         words.length > 0 && h('div', {}, h('label', {}, 'Fix wrong words (clear a box to remove the word)'),
           h('div.words', {}, words.map((w, i) => h('input', { value: w.w, size: Math.max(3, w.w.length), title: clock(w.s), 'aria-label': 'Word at ' + clock(w.s), onchange: e => { doc.words ||= structuredClone(autoWords); doc.words[i].w = e.target.value; changed(); } }))),
           doc.words && btn('Reset to transcript', () => { doc.words = null; changed(true); }, '.small'))
+      ];
+    },
+    Effects() {
+      return [
+        check('Cut pauses and “um”s', doc.tighten, v => { doc.tighten = v; }),
+        check('Zoom cuts', doc.zoom, v => { doc.zoom = v; }),
+        check('Progress bar', doc.progressBar, v => { doc.progressBar = v; }),
+        field('Your @handle on the video', h('input', { value: doc.handle || '', maxlength: 40, placeholder: '@yourname', onchange: e => { doc.handle = e.target.value; changed(); } })),
+        brand.logoId ? check('Show my brand logo', Boolean(doc.logoId), v => { doc.logoId = v ? brand.logoId : null; }) : h('p.muted', {}, 'Add a logo under Settings → Brand kit.'),
+        h('p.muted', {}, 'These appear in the rendered preview and the export. Cutting pauses needs subtitles (speech to text).')
       ];
     },
     Text() {

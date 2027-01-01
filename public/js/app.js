@@ -3,6 +3,7 @@ import { dashboard, videoPage, projects } from './library.js';
 import { editor } from './editor.js';
 import { thumbnails } from './thumbnails.js';
 import { youtube, settings } from './account.js';
+import { signIn, returnedFromGoogle } from './auth.js';
 
 const root = document.getElementById('app');
 const routes = { '': dashboard, video: videoPage, projects, edit: editor, thumbnails, youtube, settings };
@@ -53,27 +54,11 @@ async function route(email) {
   } catch (e) { main.replaceChildren(h('p.error', {}, e.message)); }
 }
 
-function signIn(allowSignup) {
-  let mode = 'login';
-  const email = h('input', { type: 'email', required: true, autocomplete: 'email' });
-  const password = h('input', { type: 'password', required: true, minlength: 8, autocomplete: 'current-password' });
-  const title = h('h1', {}, 'Sign in');
-  const submit = h('button.primary', { type: 'submit' }, 'Sign in');
-  const toggle = h('button.link', { type: 'button', onclick: () => {
-    mode = mode === 'login' ? 'register' : 'login';
-    title.textContent = submit.textContent = mode === 'login' ? 'Sign in' : 'Create account';
-    toggle.textContent = mode === 'login' ? 'Create an account' : 'I already have an account';
-  } }, 'Create an account');
-  root.replaceChildren(h('div.auth', {}, h('p.brand', {}, 'CLIPMASTER AI'), h('form.card', { onsubmit: async e => {
-    e.preventDefault();
-    try { await api('POST', '/auth/' + mode, { email: email.value, password: password.value }); start(); }
-    catch (err) { toast(err.message, true); }
-  } }, title, h('label', {}, 'Email', email), h('label', {}, 'Password', password), h('div.row', { style: 'margin-top:14px' }, submit, allowSignup && toggle))));
-}
-
+const restart = () => start().catch(e => toast(e.message, true));
 async function start() {
-  const { user, allowSignup } = await api('GET', '/auth/me');
-  if (!user) return signIn(allowSignup);
+  const { user, allowSignup, google } = await api('GET', '/auth/me');
+  returnedFromGoogle(() => {});
+  if (!user) return signIn(root, allowSignup, google, restart);
   window.onhashchange = () => route(user.email);
   route(user.email);
 }

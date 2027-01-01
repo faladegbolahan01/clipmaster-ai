@@ -7,6 +7,7 @@ import { storage, localPath } from '../storage.js';
 import { config, ROOT } from '../config.js';
 import { ffmpeg, input, probe, exec, LOW_MEMORY } from './ffmpeg.js';
 import { buildASS } from './captions.js';
+import { speechRanges, keptLength, remap, between, zoomRanges, isFiller } from './polish.js';
 
 export const SIZES = { '9:16': [1080, 1920], '16:9': [1920, 1080], '1:1': [1080, 1080] };
 export const TRANSITIONS = ['none', 'fade', 'fadeblack', 'wipeleft', 'slideleft', 'slideup', 'circleopen', 'dissolve'];
@@ -170,16 +171,53 @@ export async function render({ doc, userId, outFile, draft = false, progress = (
     }
 
     progress(0.8, 'Adding captions, text and music');
-    const total = (await probe(joined)).duration;
+    let total = (await probe(joined)).duration;
     const main = timeline(segs).at(-1).end;
     // Edited words are stored on the timeline of the main segments; the intro shifts them.
-    const words = (doc.words?.length ? doc.words : editWords(segs, transcripts)).map(w => ({ ...w, s: w.s + intro, e: w.e + intro }))
-      .filter(w => w.s < intro + main);
-    const texts = (doc.texts || []).map(t => ({ ...t, start: t.start + intro, end: t.end + intro }));
+    const shift = w => ({ ...w, s: w.s + intro, e: w.e + intro });
+    let words = (doc.words?.length ? doc.words : editWords(segs, transcripts)).map(shift).filter(w => w.s < intro + main);
+    let texts = (doc.texts || []).map(t => ({ ...t, start: t.start + intro, end: t.end + intro }));
+    let removed = 0;
+    if (doc.tighten) {
+      // Cuts follow the original speech timing, even when the subtitles were translated or corrected.
+      const ranges = speechRanges(editWords(segs, transcripts).map(shift), intro, intro + main, total);
+      const kept = keptLength(ranges);
+      if (total - kept > 0.3) {
+        progress(0.75, 'Cutting pauses and filler words');
+        const tight = path.join(work, 'tight.mp4'), keep = between(ranges);
+        fs.writeFileSync(path.join(work, 'tight.filter'),
+          `[0:v]select='${keep}',setpts=N/(${FPS}*TB)[v];[0:a]aresample=48000,asetnsamples=n=480,aselect='${keep}',asetpts=N/SR/TB[a]`);
+        await ffmpeg([...input(joined), '-filter_complex_script', 'tight.filter', '-map', '[v]', '-map', '[a]',
+          '-c:v', 'libx264', ...preset, '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', tight], { cwd: work });
+        joined = tight;
+        const move = w => ({ ...w, s: remap(w.s, ranges), e: remap(w.e, ranges) });
+        words = words.filter(w => !(doc.words?.length ? false : isFiller(w.w))).map(move).filter(w => w.e - w.s > 0.02);
+        texts = texts.map(t => ({ ...t, start: remap(t.start, ranges), end: remap(t.end, ranges) }));
+        const now = (await probe(tight)).duration;
+        removed = total - now;
+        total = now;
+      }
+    }
+    if (doc.handle) texts.push({ text: doc.handle, start: 0, end: total, x: 50, y: 7, size: 36, color: '#ffffff' });
     fs.writeFileSync(path.join(work, 'subs.ass'), buildASS({ width: W, height: H, captions: doc.captions, words, texts }));
     const fonts = config.fontsDir ? `:fontsdir='${config.fontsDir.replace(/\\/g, '/').replace(/:/g, '\\:')}'` : '';
     const args = [...input(joined)];
-    let graph = `[0:v]ass=subs.ass${fonts}[v]`, audioMap = '0:a';
+    let base = '[0:v]', graph = '', audioMap = '0:a';
+    const zooms = doc.zoom ? zoomRanges(words, total) : [];
+    if (zooms.length) {
+      graph += `[0:v]split[wide][near];[near]scale=${even(W * 1.12)}:${even(H * 1.12)},crop=${W}:${H}[zoomed];[wide][zoomed]overlay=enable='${between(zooms)}'[punched];`;
+      base = '[punched]';
+    }
+    let logo = null;
+    if (doc.logoId) logo = await assetFor(doc.logoId);
+    graph += `${base}ass=subs.ass${fonts}${doc.progressBar || logo ? '[captioned]' : '[v]'}`;
+    if (doc.progressBar) {
+      const bar = even(H / 120);
+      graph += `;color=c=0x8b5cf6:s=${W}x${bar}:r=${FPS}:d=${total.toFixed(3)}[bar];[captioned][bar]overlay=x='-w+w*t/${total.toFixed(3)}':y=H-h${logo ? '[barred]' : '[v]'}`;
+    }
+    // The logo input comes after any music so the audio input numbers stay the same.
+    const logoInput = doc.music?.assetId ? 2 : 1;
+    if (logo) graph += `;[${logoInput}:v]scale=${even(Math.min(W, H) * 0.16)}:-2[logo];${doc.progressBar ? '[barred]' : '[captioned]'}[logo]overlay=x=W-w-${even(W * 0.04)}:y=${even(H * 0.04)}[v]`;
     if (doc.music?.assetId) {
       const m = await assetFor(doc.music.assetId);
       args.push('-stream_loop', '-1', ...input(m.file));
@@ -189,10 +227,11 @@ export async function render({ doc, userId, outFile, draft = false, progress = (
         : `[0:a][m]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]`;
       audioMap = '[a]';
     }
+    if (logo) args.push(...input(logo.file));
     await ffmpeg([...args, '-filter_complex', graph, '-map', '[v]', '-map', audioMap, '-t', total.toFixed(3),
       '-c:v', 'libx264', ...preset, '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', outFile],
       { cwd: work, duration: total, progress: p => progress(0.8 + p * 0.19) });
-    return { duration: total, reframing };
+    return { duration: total, reframing, removed: Math.round(removed * 10) / 10 };
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }

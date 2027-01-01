@@ -116,7 +116,8 @@ export const publicClip = c => ({
 router.get('/videos', (req, res) => res.json(all('SELECT * FROM videos WHERE user_id=? ORDER BY created DESC', req.user.id).map(publicVideo)));
 router.get('/videos/:id', (req, res) => {
   const v = owned('videos', req.params.id, req);
-  res.json({ ...publicVideo(v), clips: all('SELECT * FROM clips WHERE video_id=? ORDER BY start', v.id).map(publicClip),
+  const done = get("SELECT result FROM jobs WHERE target=? AND type='summary' AND status='done' ORDER BY created DESC, rowid DESC LIMIT 1", v.id);
+  res.json({ ...publicVideo(v), summary: done ? JSON.parse(done.result) : null, clips: all('SELECT * FROM clips WHERE video_id=? ORDER BY start', v.id).map(publicClip),
     transcript: v.transcript ? JSON.parse(v.transcript) : null });
 });
 const file = (column, table, name) => async (req, res) => {
@@ -154,6 +155,12 @@ router.post('/videos/:id/analyze', (req, res) => {
   if (length < 5 || length > 180) throw bad('Clip length must be 5 to 180 seconds');
   if (count < 1 || count > 20) throw bad('Choose 1 to 20 clips');
   enqueue(req.user.id, 'analyze', v.id, { length, count, focus: String(req.body.focus || '').slice(0, 300) });
+  res.json({});
+});
+router.post('/videos/:id/summary', (req, res) => {
+  const v = owned('videos', req.params.id, req);
+  if (v.status !== 'ready') throw bad('The video is still processing');
+  enqueue(req.user.id, 'summary', v.id);
   res.json({});
 });
 router.post('/videos/:id/clips', async (req, res) => {
